@@ -518,6 +518,33 @@ def _flood_fill(image: QImage, x: int, y: int, fill_color: QColor,
                            fill_color.red(), fill_color.alpha())
 
 
+def _grow_within(mask: np.ndarray, allowed: np.ndarray, n: int) -> np.ndarray:
+    """mask を n px 広げるが、広がった先は allowed（塗った所＋線の下）のうち
+    mask から allowed の中を通ってつながっている所だけにする（塗りの拡張用）。
+
+    ただ dilate すると、拡張が線の幅より大きいとき線を突き抜けて向こう側まで
+    塗ってしまう。また、線の向こうの隙間を挟んだ別の線の下まで塗らないよう、
+    塗った所に接している線だけを対象にする。"""
+    m = mask.astype(bool)
+    if n <= 0 or not m.any():
+        return m
+    ys, xs = np.nonzero(m)
+    h, w = m.shape
+    y0, y1 = max(0, ys.min() - n), min(h, ys.max() + n + 1)
+    x0, x1 = max(0, xs.min() - n), min(w, xs.max() + n + 1)
+    sub = m[y0:y1, x0:x1].astype(np.uint8)
+    ksize = n * 2 + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    reach = (cv2.dilate(sub, kernel) > 0) & allowed[y0:y1, x0:x1]
+    # 広がった所のうち、塗った所と（線の下を通って）つながっている塊だけ残す
+    num, labels = cv2.connectedComponents(reach.astype(np.uint8), connectivity=8)
+    touching = np.unique(labels[sub > 0])
+    keep = np.isin(labels, touching[touching > 0])
+    out = np.zeros_like(m)
+    out[y0:y1, x0:x1] = keep
+    return out | m
+
+
 def _flood_fill_expanded(image: QImage, x: int, y: int,
                           fill_color: QColor, ref_image: QImage | None,
                           expand: int, close_gap: int = 0,
@@ -553,7 +580,13 @@ def _flood_fill_expanded(image: QImage, x: int, y: int,
 
     ksize = abs(expand) * 2 + 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-    if expand > 0:
+    if expand > 0 and ref_image is not None:
+        # 参照レイヤーの線の下へは広げるが、線を突き抜けた向こう側へは出さない
+        rptr = ref_image.constBits(); rptr.setsize(nbytes)
+        ref_arr = np.frombuffer(rptr, dtype=np.uint8).reshape(h, w, 4)
+        allowed = (painted_mask > 0) | ~_line_free_mask(ref_arr, line_threshold)
+        expanded_mask = _grow_within(painted_mask > 0, allowed, expand).astype(np.uint8)
+    elif expand > 0:
         expanded_mask = cv2.dilate(painted_mask, kernel)
     else:
         expanded_mask = cv2.erode(painted_mask, kernel)
@@ -647,7 +680,11 @@ def _fill_closed_regions_in_area(image: QImage, area_mask: np.ndarray,
         # 太らせた線の分だけ痩せた塗りを、元の線の手前まで戻す
         grown = cv2.dilate(fill_mask.astype(np.uint8), gap_kernel) > 0
         fill_mask = grown & (true_line == 0) & area_bool
-    if expand:
+    if expand > 0 and ref_image is not None:
+        # バケツと同じく、参照の線の下までにとどめて向こう側へは出さない
+        ref_line = ~_line_free_mask(judge_arr, line_threshold)
+        fill_mask = _grow_within(fill_mask, fill_mask | ref_line, expand)
+    elif expand:
         ksize = abs(expand) * 2 + 1
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
         op = cv2.dilate if expand > 0 else cv2.erode

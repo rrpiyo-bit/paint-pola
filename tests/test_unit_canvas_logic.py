@@ -169,6 +169,49 @@ class TestFloodFillExpanded:
 
 # ── _fill_closed_regions_in_area（投げなわ選択内の閉領域塗りつぶし）──────────────
 
+class TestExpandUnderReferenceLine:
+    """拡張は参照レイヤーの線の下まで広がるが、線を突き抜けて向こうへは出ない。"""
+
+    @staticmethod
+    def _ref():
+        # 太い線 x=40..51 と、隙間を挟んだ別の線 x=56..59
+        ref = make_transparent_image(100, 40)
+        p = QPainter(ref)
+        p.fillRect(40, 0, 12, 40, QColor(0, 0, 0))
+        p.fillRect(56, 0, 4, 40, QColor(0, 0, 0))
+        p.end()
+        return ref
+
+    @staticmethod
+    def _right_edge(img):
+        return max(x for x in range(img.width()) if px(img, x, 20).alpha() > 0)
+
+    @pytest.mark.parametrize("expand, edge", [(0, 39), (3, 42), (8, 47), (12, 51), (30, 51)])
+    def test_bucket(self, expand, edge):
+        img = make_transparent_image(100, 40)
+        _flood_fill_expanded(img, 10, 20, QColor(255, 0, 0), self._ref(), expand)
+        assert self._right_edge(img) == edge
+        assert px(img, 50, 5).alpha() == (255 if expand >= 12 else 0)
+
+    def test_lasso_fill(self):
+        ref = self._ref()
+        p = QPainter(ref)          # 左側を囲んで閉じた領域にする
+        p.fillRect(0, 0, 40, 2, QColor(0, 0, 0))
+        p.fillRect(0, 38, 40, 2, QColor(0, 0, 0))
+        p.fillRect(0, 0, 2, 40, QColor(0, 0, 0))
+        p.end()
+        img = make_transparent_image(100, 40)
+        area = np.zeros((40, 100), dtype=np.uint8)
+        area[:, :54] = 1           # 投げなわは太い線の少し右まで
+        assert _fill_closed_regions_in_area(img, area, QColor(255, 0, 0), ref, 30) >= 1
+        assert self._right_edge(img) == 51
+
+    def test_negative_expand_still_shrinks(self):
+        img = make_transparent_image(100, 40)
+        _flood_fill_expanded(img, 10, 20, QColor(255, 0, 0), self._ref(), -3)
+        assert self._right_edge(img) == 36
+
+
 class TestFillClosedRegionsInArea:
     """クリスタ風「投げなわで囲んだ範囲内の閉じた線画領域だけを塗る」機能。
     大キャンバス・多数の閉領域でも高速に処理できるよう、cv2.connectedComponents の
