@@ -6,6 +6,7 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import cv2
 import numpy as np
 import pytest
 from PyQt6.QtCore import QPoint, QPointF, QRect, Qt
@@ -102,6 +103,34 @@ class TestMeshWarp:
         assert len(xs) > 0
         assert xs.min() + ox >= 30 and ys.min() + oy >= 30
         assert xs.max() + ox < 60 and ys.max() + oy < 60
+
+
+    def test_lines_stay_connected_across_cells(self):
+        """格子点を大きく動かしても、セルの境目で線が途切れない。"""
+        img = blank(300, 90)
+        p = QPainter(img)
+        for y in (20, 45, 70):
+            p.fillRect(0, y - 3, 300, 6, QColor(0, 0, 0))
+        p.fillRect(150, 0, 6, 90, QColor(0, 0, 0))
+        p.end()
+        grid = even_grid(300, 90, 3)
+        # 右の列を斜めに大きくゆがめる（右上を下げ、真ん中の行の右端を外へ）
+        grid[0][3] = QPointF(310, 5)
+        grid[1][3] = QPointF(330, 55)
+        grid[1][2] = QPointF(200, 25)
+        grid[2][2] = QPointF(215, 50)
+        out, ox, oy = Canvas._warp_mesh_image(mesh_owner(img, grid, 3))
+        a = to_np(out)
+        n, _ = cv2.connectedComponents((a[:, :, 3] > 100).astype(np.uint8))
+        assert n - 1 == 1  # 背景を除いて1つにつながっている
+
+    def test_folded_cell_does_not_crash(self):
+        """格子点を隣の点の向こうまで動かして折り返しても描ける。"""
+        img = self._img()
+        grid = even_grid(90, 90, 3)
+        grid[1][1] = QPointF(70, 70)
+        out, ox, oy = Canvas._warp_mesh_image(mesh_owner(img, grid, 3))
+        assert (to_np(out)[:, :, 3] > 128).sum() > 0
 
 
 class TestClipping:

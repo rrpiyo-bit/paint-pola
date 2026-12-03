@@ -1009,6 +1009,42 @@ class TestFillOptions:
         assert px(top, 150, 150).red() == 255
         assert px(top, 60, 60).alpha() == 0
 
+    @staticmethod
+    def _wide_layer_split_by_line(win):
+        """キャンバスより一回り大きいレイヤーに、キャンバスの上端から下端まで
+        だけの縦線を引く（キャンバスの外では線が途切れている）。"""
+        ls = win.layer_stack
+        lyr = new_layer(win)
+        big = QImage(ls.width + 200, ls.height + 200, QImage.Format.Format_ARGB32)
+        big.fill(Qt.GlobalColor.transparent)
+        lyr.image, lyr.offset_x, lyr.offset_y = big, -100, -100
+        fill(lyr.image, QRect(200 + 100, 100, 4, ls.height), QColor(0, 0, 0))
+        return lyr
+
+    @pytest.mark.parametrize("mode", ["ref_self", "all"])
+    def test_bucket_does_not_leak_around_outside_canvas(self, win, mode):
+        """見えないキャンバスの外を回り込んで、線の向こう側まで塗らない。"""
+        c = win.canvas
+        lyr = self._wide_layer_split_by_line(win)
+        c.tool = Tool.FILL
+        c.pen_color = QColor(255, 0, 0)
+        c.fill_reference_mode = mode
+        c.fill_expand = 2
+        click(c, 100, 100)
+        assert px(lyr, 100, 100).red() == 255
+        assert px(lyr, 0, 0).red() == 255
+        assert px(lyr, 300, 100).alpha() == 0       # 線の向こう側
+        assert px(lyr, -50, 100).alpha() == 0       # キャンバスの外
+
+    def test_lasso_fill_stops_at_canvas_edge(self, win):
+        c = win.canvas
+        lyr = self._wide_layer_split_by_line(win)
+        c.tool = Tool.LASSO_FILL
+        c.pen_color = QColor(255, 0, 0)
+        c.fill_reference_mode = "all"
+        drag(c, [(-50, -50), (150, -50), (150, 150), (-50, 150)])
+        assert px(lyr, -20, 50).alpha() == 0         # キャンバスの外は塗らない
+
     def test_tolerance_option_only_on_bucket(self, win):
         win._on_tool_change(Tool.FILL)
         assert "fill_tolerance" in visible_keys(win)

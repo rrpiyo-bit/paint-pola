@@ -279,6 +279,115 @@ def _changed_rect(before: QImage, after: QImage) -> QRect | None:
                  int(cols[-1] - cols[0] + 1), int(rows[-1] - rows[0] + 1))
 
 
+def _inverse_bilinear(qx, qy, x0: int, y0: int, x1: int, y1: int):
+    """四角形（左上・右上・左下・右下の順の格子点）の中の画素について、
+    双一次補間のパラメータ (u, v) の候補を [(u, v), ...] で返す。範囲は画素
+    [x0,x1)×[y0,y1)、点は画素の中心。四角形の外の画素は u, v が 0〜1 から外れる。
+
+    p = P00 + u·e + v·f + u·v·g を v の2次方程式にして解く。格子点を動かして
+    セルが折り返した所では、両方の解が 0〜1 に入る（絵が2枚重なる）ので
+    候補を両方返す。
+    """
+    ys, xs = np.mgrid[y0:y1, x0:x1].astype(np.float64)
+    return _inverse_bilinear_at(qx, qy, xs + 0.5, ys + 0.5)
+
+
+def _inverse_bilinear_coarse(qx, qy, x0: int, y0: int, x1: int, y1: int, step: int = 4):
+    """_inverse_bilinear と同じ結果を、step 画素おきに解いて間を補間して作る。
+
+    u, v は画素の位置に対してなめらかに変わるので、間引いて解いても
+    補間の誤差は 1/1000 画素ほどで見た目は変わらない。全画素で2次方程式を
+    解くと、大きな絵のメッシュ変形が1回 1 秒近くかかっていた。
+    範囲の外側も step ぶん余分に解いて、ふちでも外挿にならないようにする。
+    """
+    w, h = x1 - x0, y1 - y0
+    if w * h < 4096:
+        return _inverse_bilinear(qx, qy, x0, y0, x1, y1)
+    mw = -(-w // step) + 2
+    mh = -(-h // step) + 2
+    # 粗い点 k は、細かい画素 (k-1)*step + (step-1)/2 の中心にあたる
+    # （cv2.resize で step 倍にしたときの位置合わせ）
+    base = 0.5 - step + (step - 1) / 2
+    ys, xs = np.mgrid[0:mh, 0:mw].astype(np.float64)
+    cands, unsure = _inverse_bilinear_at(qx, qy, x0 + base + xs * step,
+                                         y0 + base + ys * step, raw=True)
+    # 補間した値が本当にその画素へ写るかを確かめる用（画素の中心）
+    px = np.arange(x0, x1, dtype=np.float32) + 0.5
+    py = (np.arange(y0, y1, dtype=np.float32) + 0.5)[:, None]
+    ex, ey = qx[1] - qx[0], qy[1] - qy[0]
+    fx, fy = qx[2] - qx[0], qy[2] - qy[0]
+    gx = qx[0] - qx[1] - qx[2] + qx[3]
+    gy = qy[0] - qy[1] - qy[2] + qy[3]
+    out = []
+    for u, v in cands:
+        uv = []
+        for a in (u, v):
+            a = np.nan_to_num(a.astype(np.float32), nan=-9.0, posinf=-9.0, neginf=-9.0)
+            a = np.clip(a, -9.0, 9.0)
+            big = cv2.resize(a, (mw * step, mh * step), interpolation=cv2.INTER_LINEAR)
+            uv.append(big[step:step + h, step:step + w])
+        u, v = uv
+        if not unsure:
+            out.append((u, v))
+            continue
+        # 解が無い所（折り返しのふちの外）や式が割り切れない所は、補間すると
+        # でたらめな値になる。写した先が画素から半画素以上ずれていたら使わない。
+        uvv = u * v
+        dx = qx[0] + u * ex + v * fx + uvv * gx - px
+        dy = qy[0] + u * ey + v * fy + uvv * gy - py
+        bad = dx * dx + dy * dy > 0.25
+        out.append((np.where(bad, -1.0, u), v))
+    return out
+
+
+def _inverse_bilinear_at(qx, qy, px, py, raw: bool = False):
+    """画素の中心 (px, py) ごとに (u, v) の候補を解く。raw なら解が無い所でも
+    印（-1）に置き換えず、なめらかにつながる値のままにする（間引いて補間する用）。
+    そのときは (候補, 解が無い・割り切れない所があったか) を返す。"""
+    unsure = [False]  # raw のとき、解が無い・割り切れない所があったか
+    hx = px - qx[0]
+    hy = py - qy[0]
+    ex, ey = qx[1] - qx[0], qy[1] - qy[0]
+    fx, fy = qx[2] - qx[0], qy[2] - qy[0]
+    gx = qx[0] - qx[1] - qx[2] + qx[3]
+    gy = qy[0] - qy[1] - qy[2] + qy[3]
+    # h = u(e + v g) + v f の両辺と (e + v g) の外積を取ると u が消える
+    k2 = fx * gy - fy * gx
+    k1 = (fx * ey - fy * ex) - (hx * gy - hy * gx)
+    k0 = -(hx * ey - hy * ex)
+
+    def solve_u(v):
+        dx = ex + gx * v
+        dy = ey + gy * v
+        use_x = np.abs(dx) >= np.abs(dy)
+        den = np.where(use_x, dx, dy)
+        num = np.where(use_x, hx - fx * v, hy - fy * v)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if raw:
+                unsure[0] |= bool((np.abs(den) < 1e-6).any())
+                return num / den
+            return np.where(np.abs(den) > 1e-12, num / den, -1.0)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if abs(k2) < 1e-9:
+            # 向かい合う辺が平行（平行四辺形など）なら1次方程式
+            if raw:
+                unsure[0] |= bool((np.abs(k1) < 1e-6).any())
+                return [(solve_u(-k0 / k1), -k0 / k1)], unsure[0]
+            v = np.where(np.abs(k1) > 1e-12, -k0 / k1, -1.0)
+            return [(solve_u(v), v)]
+        disc = k1 * k1 - 4.0 * k2 * k0
+        sq = np.sqrt(np.maximum(disc, 0.0))
+        va = (-k1 - sq) / (2.0 * k2)
+        vb = (-k1 + sq) / (2.0 * k2)
+    if raw:
+        unsure[0] |= bool((disc < 0).any())
+        return [(solve_u(va), va), (solve_u(vb), vb)], unsure[0]
+    neg = disc < 0
+    return [(solve_u(va), np.where(neg, -1.0, va)),
+            (solve_u(vb), np.where(neg, -1.0, vb))]
+
+
 def _shifted_image(img: QImage, size, shift) -> QImage:
     """img を shift だけずらして、size の透明な画像に置いたものを返す。"""
     out = QImage(size, QImage.Format.Format_ARGB32)
@@ -294,7 +403,8 @@ def _flood_fill(image: QImage, x: int, y: int, fill_color: QColor,
                 ref_image: QImage | None = None,
                 close_gap: int = 0, line_threshold: int = LINE_ALPHA_THRESHOLD,
                 include_self: bool = False, tolerance: int = 0,
-                color_judge: QImage | None = None):
+                color_judge: QImage | None = None,
+                bounds: tuple[int, int, int, int] | None = None):
     """連結領域を numpy/cv2 のラベリングで検出し、一括書き込みする塗りつぶし。
     QImage.pixel()/setPixel() を1ピクセルずつ呼ぶ旧scanline実装は、大キャンバスで
     UIスレッドが長時間ブロックされフリーズ/クラッシュする原因になっていたため廃止。
@@ -313,10 +423,18 @@ def _flood_fill(image: QImage, x: int, y: int, fill_color: QColor,
     tolerance: 色で判定するとき（参照なし・すべてのレイヤー）、クリックした所と
         各チャンネルの差がこの % 以内なら同じ色とみなす。0 で完全一致。
     color_judge: 色の判定に使う画像（「すべてのレイヤー」の合成）。None なら
-        塗るレイヤー自身で判定する。image と同じ大きさ・座標であること。"""
+        塗るレイヤー自身で判定する。image と同じ大きさ・座標であること。
+    bounds: 塗ってよい範囲 (x0, y0, x1, y1)（x1・y1 は含まない）。レイヤー画像が
+        キャンバスより大きいとき、見えない外側を伝って塗りが回り込まないよう
+        キャンバスの範囲を渡す。"""
     w, h = image.width(), image.height()
     if not (0 <= x < w and 0 <= y < h):
         return
+    if bounds is not None:
+        bx0, by0 = max(0, bounds[0]), max(0, bounds[1])
+        bx1, by1 = min(w, bounds[2]), min(h, bounds[3])
+        if not (bx0 <= x < bx1 and by0 <= y < by1):
+            return
 
     if ref_image is not None:
         judge = ref_image
@@ -351,6 +469,10 @@ def _flood_fill(image: QImage, x: int, y: int, fill_color: QColor,
         else:
             diff = np.abs(judge_arr.astype(np.int16) - seed.astype(np.int16))
             candidate = diff.max(axis=2) <= tol
+    if bounds is not None:
+        inside = np.zeros((h, w), dtype=bool)
+        inside[by0:by1, bx0:bx1] = True
+        candidate = candidate & inside
     if not candidate[y, x]:
         return
     original_candidate = candidate
@@ -401,17 +523,18 @@ def _flood_fill_expanded(image: QImage, x: int, y: int,
                           expand: int, close_gap: int = 0,
                           line_threshold: int = LINE_ALPHA_THRESHOLD,
                           include_self: bool = False, tolerance: int = 0,
-                          color_judge: QImage | None = None):
+                          color_judge: QImage | None = None,
+                          bounds: tuple[int, int, int, int] | None = None):
     """flood fill 後に expand px だけ塗り範囲を膨張(正)/収縮(負)させる。"""
     if expand == 0:
         _flood_fill(image, x, y, fill_color, ref_image, close_gap, line_threshold,
-                    include_self, tolerance, color_judge)
+                    include_self, tolerance, color_judge, bounds)
         return
 
     # fill 前のスナップショット
     before = image.copy()
     _flood_fill(image, x, y, fill_color, ref_image, close_gap, line_threshold,
-                include_self, tolerance, color_judge)
+                include_self, tolerance, color_judge, bounds)
 
     # 「新たに塗られたピクセル」のマスクを numpy で取り出す
     w, h = image.width(), image.height()
@@ -434,6 +557,11 @@ def _flood_fill_expanded(image: QImage, x: int, y: int,
         expanded_mask = cv2.dilate(painted_mask, kernel)
     else:
         expanded_mask = cv2.erode(painted_mask, kernel)
+    if bounds is not None:
+        # 膨らませた分もキャンバスの外へははみ出させない
+        outside = np.ones((h, w), dtype=bool)
+        outside[max(0, bounds[1]):max(0, bounds[3]), max(0, bounds[0]):max(0, bounds[2])] = False
+        expanded_mask[outside] = 0
 
     # before を復元してから expanded_mask の範囲に fill_color を適用
     result_arr = arr_before.copy()
@@ -2177,49 +2305,44 @@ class Canvas(QWidget):
         arr = np.frombuffer(bits, dtype=np.uint8).reshape(
             sh, pre.bytesPerLine() // 4, 4)[:, :sw]
 
+        # 出力の各画素が元画像のどこから来るかを求めて、まとめて remap する。
+        # セルごとに射影変換すると、隣り合うセルで共有する辺の上の点の対応が
+        # セルごとに食い違い、セルの境目で線が途切れていた（格子点を大きく
+        # 動かすほどひどい）。双一次（バイリニア）なら辺の上は両側のセルで
+        # 同じ対応になるので、境目で絵がつながる。
+        src = np.ascontiguousarray(arr)
         result_arr = np.zeros((out_h, out_w, 4), dtype=np.uint8)
-        pad = 2  # 補間で隣のセルの端の色も拾えるよう少し広く切り出す
-
+        gx =np.array([[q.x() - bb_min_x for q in row] for row in grid], dtype=np.float64)
+        gy = np.array([[q.y() - bb_min_y for q in row] for row in grid], dtype=np.float64)
         for row in range(n):
             for col in range(n):
-                # ソース矩形（元画像内のセル）
-                sx0 = sw * col / n
-                sy0 = sh * row / n
-                sx1 = sw * (col + 1) / n
-                sy1 = sh * (row + 1) / n
-                cx0 = max(0, int(math.floor(sx0)) - pad)
-                cy0 = max(0, int(math.floor(sy0)) - pad)
-                cx1 = min(sw, int(math.ceil(sx1)) + pad)
-                cy1 = min(sh, int(math.ceil(sy1)) + pad)
-                src_pts = np.float32([[sx0 - cx0, sy0 - cy0], [sx1 - cx0, sy0 - cy0],
-                                      [sx1 - cx0, sy1 - cy0], [sx0 - cx0, sy1 - cy0]])
-
-                # デスト四角形（メッシュ格子点）
-                quad = [grid[row][col], grid[row][col + 1],
-                        grid[row + 1][col + 1], grid[row + 1][col]]
-                dst_pts = np.float32([[q.x() - bb_min_x, q.y() - bb_min_y] for q in quad])
-                dx0 = max(0, int(math.floor(dst_pts[:, 0].min())))
-                dy0 = max(0, int(math.floor(dst_pts[:, 1].min())))
-                dx1 = min(out_w, int(math.ceil(dst_pts[:, 0].max())) + 1)
-                dy1 = min(out_h, int(math.ceil(dst_pts[:, 1].max())) + 1)
+                qx = (gx[row, col], gx[row, col + 1], gx[row + 1, col], gx[row + 1, col + 1])
+                qy = (gy[row, col], gy[row, col + 1], gy[row + 1, col], gy[row + 1, col + 1])
+                dx0 = max(0, int(math.floor(min(qx))))
+                dy0 = max(0, int(math.floor(min(qy))))
+                dx1 = min(out_w, int(math.ceil(max(qx))) + 1)
+                dy1 = min(out_h, int(math.ceil(max(qy))) + 1)
                 if dx1 <= dx0 or dy1 <= dy0:
                     continue
-                local = dst_pts - np.float32([dx0, dy0])
-
-                M = cv2.getPerspectiveTransform(src_pts, local)
-                cell = cv2.warpPerspective(arr[cy0:cy1, cx0:cx1], M, (dx1 - dx0, dy1 - dy0),
-                                           flags=cv2.INTER_LINEAR,
-                                           borderMode=cv2.BORDER_CONSTANT,
-                                           borderValue=(0, 0, 0, 0))
-                # このセルの四角形の中だけを使う。射影変換は四角形の外にも
-                # 画像全体を写すので、そのまま重ねると絵の分身が出る。
-                mask = np.zeros((dy1 - dy0, dx1 - dx0), dtype=np.uint8)
-                cv2.fillConvexPoly(mask, np.round(local).astype(np.int32), 1)
-                if not mask.any():
-                    continue
-                dst = result_arr[dy0:dy1, dx0:dx1]
-                sel = mask.astype(bool)
-                dst[sel] = cell[sel]
+                # セルの内外の判定に1画素ぶんほどの余裕を持たせる。間引いて解いた
+                # 誤差で、ちょうど辺の上の画素が両側のセルから漏れて隙間になるのを防ぐ
+                # （両側で同じ色を写すので、重なっても見た目は変わらない）。
+                eps = 1.0 / max(dx1 - dx0, dy1 - dy0)
+                for u, v in _inverse_bilinear_coarse(qx, qy, dx0, dy0, dx1, dy1):
+                    ok = (u >= -eps) & (u <= 1 + eps) & (v >= -eps) & (v <= 1 + eps)
+                    if not ok.any():
+                        continue
+                    sx = np.where(ok, (col + np.clip(u, 0, 1)) * (sw / n) - 0.5, -10.0)
+                    sy = np.where(ok, (row + np.clip(v, 0, 1)) * (sh / n) - 0.5, -10.0)
+                    cell = cv2.remap(src, sx.astype(np.float32), sy.astype(np.float32),
+                                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                                     borderValue=(0, 0, 0, 0))
+                    # セルが重なる所（格子点を隣の点より先へ動かして折り返した所）
+                    # では濃い方を残す。後のセルの透明な所で前のセルの絵を消さない
+                    # ため。境目の画素は両側のセルで同じ色になるのでどちらでも同じ。
+                    dst = result_arr[dy0:dy1, dx0:dx1]
+                    sel = ok & (cell[:, :, 3] > dst[:, :, 3])
+                    dst[sel] = cell[sel]
 
         result_img = QImage(result_arr.data, out_w, out_h, result_arr.strides[0],
                             QImage.Format.Format_ARGB32_Premultiplied).convertToFormat(
@@ -3157,7 +3280,11 @@ class Canvas(QWidget):
             _flood_fill_expanded(layer.image, lp.x(), lp.y(), self.pen_color, ref_img,  # type: ignore
                                  self.fill_expand, self.fill_close_gap, thr,
                                  self.fill_reference_mode == "ref_self",
-                                 self.fill_tolerance, color_judge)
+                                 self.fill_tolerance, color_judge,
+                                 # キャンバスの外（見えない所）は塗りの範囲に入れない
+                                 (-layer.offset_x, -layer.offset_y,
+                                  self.layer_stack.width - layer.offset_x,
+                                  self.layer_stack.height - layer.offset_y))
             self._apply_clip_to_selection()
             self.update()
 
@@ -3686,6 +3813,11 @@ class Canvas(QWidget):
         ptr = mask_img.bits(); ptr.setsize(nbytes)
         mask_arr = np.frombuffer(ptr, dtype=np.uint8).reshape(lh, lw, 4)
         area_mask = (mask_arr[:, :, 3] > 0).astype(np.uint8)
+        # キャンバスの外（見えない所）は塗らない
+        inside = np.zeros_like(area_mask)
+        inside[max(0, -loy):max(0, self.layer_stack.height - loy),
+               max(0, -lox):max(0, self.layer_stack.width - lox)] = 1
+        area_mask &= inside
         if not area_mask.any():
             return
 

@@ -280,14 +280,10 @@ class Layer:
         alpha = arr[:, :, 3]
         ksize = self.border_size * 2 + 1
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-        # 線画の内部の線1本1本にも縁がにじまないよう、まず不透明部分全体を
-        # 「塗りつぶしたシルエット」（穴埋め済みの外形のみ）にしてから、その
-        # シルエットを dilate する。これでイラスト全体の最外周にだけ縁が付く。
-        opaque = (alpha > 127).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(opaque, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        silhouette = np.zeros_like(opaque)
-        if contours:
-            cv2.drawContours(silhouette, contours, -1, 255, thickness=cv2.FILLED)
+        # 不透明部分をそのまま dilate する。以前は外形だけのシルエット（穴埋め
+        # 済み）を使っていたため、線で囲まれた内側の透明な所（腕と体の間など）
+        # に縁が付かなかった。
+        silhouette = (alpha > 127).astype(np.uint8) * 255
         dilated = cv2.dilate(silhouette, kernel)
         # シルエットの外側にはみ出た dilate 領域だけを縁色で塗る。シルエット内部
         # （線画のアンチエイリアシング縁を含む）は縁色を敷かず、元画像のみを使う。

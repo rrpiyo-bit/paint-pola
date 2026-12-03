@@ -69,6 +69,24 @@ class TestLayer:
                 break
         assert found_red, "縁取りピクセルが見つからない"
 
+    def test_border_also_inside_closed_line(self):
+        """線で囲まれた内側の透明な所にも縁が付く（以前は外周だけだった）。"""
+        from PyQt6.QtGui import QPainter, QPen
+        layer = Layer("test", W, H)
+        p = QPainter(layer.image)
+        p.setPen(QPen(QColor(0, 0, 0, 255), 4))
+        p.drawRect(20, 20, 60, 60)
+        p.end()
+        layer.border_enabled = True
+        layer.border_size = 3
+        layer.border_color = QColor(255, 0, 0, 255)
+        result = layer.image_with_border()
+        inner = px(result, 24, 50)      # 線のすぐ内側
+        assert inner.red() > 200 and inner.green() < 50 and inner.alpha() > 200
+        assert px(result, 50, 50).alpha() == 0     # 内側の真ん中は透明のまま
+        outer = px(result, 15, 50)      # 線のすぐ外側
+        assert outer.red() > 200 and outer.alpha() > 200
+
     def test_border_zero_size_passthrough(self):
         layer = Layer("test", W, H)
         layer.border_enabled = True

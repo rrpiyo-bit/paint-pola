@@ -3599,6 +3599,17 @@ class TestPalettePersistence:
         assert len(p._palette_swatches) == 1
         assert p._palette_swatches[0].color().name() == "#112233"
 
+    def test_hakata_kenjo_palette(self):
+        """組み込みパレット「博多織五色献上」が選べ、紫・青・赤・黄・紺の5色が並ぶこと。"""
+        import color_panel as cp
+        p = cp.ColorPanel()
+        idx = p._palette_combo.findData("博多織五色献上")
+        assert idx >= 0
+        p._palette_combo.setCurrentIndex(idx)
+        assert p._current_palette == "博多織五色献上"
+        assert [s.color().name() for s in p._palette_swatches] == [
+            "#884898", "#0095d9", "#e60033", "#ffd900", "#223a70"]
+
     def test_alpha_is_preserved(self):
         """半透明の色も透明度ごと保存されること。"""
         import color_panel as cp
